@@ -9,7 +9,7 @@ updatenightly: local/bin/pmbp.pl clean build
 	$(CURL) -f -l https://gist.githubusercontent.com/wakaba/34a71d3137a52abb562d/raw/gistfile1.txt | sh
 	git add modules t_deps/modules
 	perl local/bin/pmbp.pl --update
-	git add config lib/
+	git add config lib/ data/tls-certs.pem
 	$(CURL) -sSLf https://raw.githubusercontent.com/wakaba/ciconfig/master/ciconfig | RUN_GIT=1 REMOVE_UNUSED=1 perl
 
 clean:
@@ -22,6 +22,7 @@ clean:
 ## ------ Setup ------
 
 deps: git-submodules pmbp-install
+deps-main: pmbp-install
 
 git-submodules:
 	$(GIT) submodule update --init
@@ -30,7 +31,7 @@ PMBP_OPTIONS =
 
 local/bin/pmbp.pl:
 	mkdir -p local/bin
-	$(WGET) -O $@ https://raw.github.com/wakaba/perl-setupenv/master/bin/pmbp.pl
+	$(WGET) -O $@ https://raw.githubusercontent.com/wakaba/perl-setupenv/master/bin/pmbp.pl
 pmbp-upgrade: local/bin/pmbp.pl
 	perl local/bin/pmbp.pl $(PMBP_OPTIONS) --update-pmbp-pl
 pmbp-update: git-submodules pmbp-upgrade
@@ -56,9 +57,9 @@ lib/Web/MIME/_TypeDefs.pm: bin/generate-list.pl local/mime-types.json \
     local/mime-sniffing.json
 	$(PERL) $< > $@
 local/mime-types.json:
-	$(WGET) -O $@ https://raw.github.com/manakai/data-web-defs/master/data/mime-types.json
+	$(WGET) -O $@ https://raw.githubusercontent.com/manakai/data-web-defs/master/data/mime-types.json
 local/mime-sniffing.json:
-	$(WGET) -O $@ https://raw.github.com/manakai/data-web-defs/master/data/mime-sniffing.json
+	$(WGET) -O $@ https://raw.githubusercontent.com/manakai/data-web-defs/master/data/mime-sniffing.json
 local/url-schemes.json:
 	$(WGET) -O $@ https://raw.githubusercontent.com/manakai/data-web-defs/master/data/url-schemes.json
 
@@ -100,6 +101,7 @@ PROVE = ./prove
 test: test-deps test-main test-real-main
 
 test-deps: deps
+test-deps-main: deps-main
 
 test-main: test-main-main test-main-server
 

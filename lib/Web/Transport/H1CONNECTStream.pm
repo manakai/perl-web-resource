@@ -5,6 +5,7 @@ our $VERSION = '2.0';
 use AnyEvent;
 use Promise;
 use Promised::Flow;
+use Scalar::Util qw(weaken);
 use Web::Transport::TypeError;
 use Web::Transport::ProtocolError;
 use Web::Transport::PlatformInfo;
@@ -18,6 +19,34 @@ push our @CARP_NOT, qw(
 sub _tep ($) {
   return Promise->reject (Web::Transport::TypeError->new ($_[0]));
 } # _tep
+
+## Create the closure exposed as |$info->{has_pending_data}| which
+## forwards to the HTTP connection's |has_pending_data| method.  The
+## HTTP connection is captured weakly (and the closure is created in
+## its own subroutine scope), so that the closure does not keep the
+## HTTP connection alive and does not capture the |$info| variable of
+## the |create| method (which would create a reference cycle on Perl
+## versions whose anonymous subroutines capture the entire scope, such
+## as Perl 5.14).
+sub _make_http_has_pending_data ($) {
+  my $http = $_[0];
+  weaken $http;
+  return sub {
+    return defined $http ? $http->has_pending_data : 0;
+  };
+} # _make_http_has_pending_data
+
+## Return whether the underlying HTTP connection is closed by the peer
+## (or has become unusable), or not, by delegating to the
+## Web::Transport::HTTPStream object.  It is captured weakly for the same
+## reason as above.
+sub _make_http_peer_closed ($) {
+  my $http = $_[0];
+  weaken $http;
+  return sub {
+    return defined $http ? $http->peer_closed : 0;
+  };
+} # _make_http_peer_closed
 
 ##   parent - The hash reference used as the argument to the
 ##   Web::Transport::HTTPStream->new method.
@@ -99,6 +128,8 @@ sub create ($$) {
         if ($res->{status} == 200) {
           $info->{writable} = $res->{writable};
           $info->{readable} = $res->{readable};
+          $info->{has_pending_data} = _make_http_has_pending_data ($http);
+          $info->{peer_closed} = _make_http_peer_closed ($http);
 
           if ($args->{debug}) {
             warn "$info->{id}: $info->{type}: ready\n";
@@ -140,7 +171,7 @@ sub create ($$) {
 
 =head1 LICENSE
 
-Copyright 2016-2018 Wakaba <wakaba@suikawiki.org>.
+Copyright 2016-2026 Wakaba <wakaba@suikawiki.org>.
 
 This library is free software; you can redistribute it and/or modify
 it under the same terms as Perl itself.

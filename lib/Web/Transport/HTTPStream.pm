@@ -13,6 +13,8 @@ use TypedArray;
 use AbortController;
 use Promised::Flow;
 use Streams;
+use Carp;
+use Scalar::Util qw(weaken);
 use Web::Transport::Error;
 use Web::Transport::TypeError;
 use Web::Transport::ProtocolError;
@@ -68,6 +70,31 @@ sub _pw ($) {
   return Web::Transport::ProtocolError::HTTPParseError->_new_non_fatal ($_[0]);
 } # _pw
 
+## Create the closure exposed as |$con->{info}->{has_pending_data}|
+## which forwards to the connection's |has_pending_data| method.  The
+## connection is captured weakly (and the closure is created in its own
+## subroutine scope), so that the closure does not keep the connection
+## alive and does not create a reference cycle with the connection on
+## any Perl version.
+sub _make_h1_has_pending_data ($) {
+  my $con = $_[0];
+  weaken $con;
+  return sub {
+    return defined $con ? $con->has_pending_data : 0;
+  };
+} # _make_h1_has_pending_data
+
+## Create the closure exposed as |$con->{info}->{peer_closed}|
+## which forwards to the connection's |peer_closed| method.  The
+## connection is captured weakly for the same reason as above.
+sub _make_h1_peer_closed ($) {
+  my $con = $_[0];
+  weaken $con;
+  return sub {
+    return defined $con ? $con->peer_closed : 0;
+  };
+} # _make_h1_peer_closed
+
 ## This class, with its two subclasses, represents an HTTP connection.
 
 ## Create and return a new HTTP connection.
@@ -91,6 +118,12 @@ sub _pw ($) {
 ## method).  It is the value of the |Server:| header for the
 ## responses.  If it is not defined, the value |Server| is used.  It
 ## must be a character string.  It is encoded in UTF-8.
+##
+## There is also |lingering_limit| argument, which is the maximum number
+## of bytes, counted after the last output is written, read and
+## discarded during the lingering read after the connection is closed.
+## It is used only for the server connection cleanup.  If it is not
+## defined, the value 64 KB is used.
 sub new ($$) {
   my $args = $_[1];
   my $con = bless {
@@ -100,6 +133,13 @@ sub new ($$) {
   if ($args->{server}) {
     $con->{is_server} = 1;
     $con->{rbuf} = '';
+  }
+
+  my $lingering_limit = $args->{lingering_limit};
+  if (defined $lingering_limit and $lingering_limit >= 0) {
+    $con->{lingering_limit} = 0 + $lingering_limit;
+  } else {
+    $con->{lingering_limit} = 64 * 1024;
   }
 
   $con->{ready} = _pcap;
@@ -150,6 +190,10 @@ sub new ($$) {
       warn "$con->{id}: H1: DEBUG mode |$con->{DEBUG}|\n" unless $con->{DEBUG} eq '1';
     }
 
+    $con->{has_pending_data} = delete $info->{has_pending_data};
+    $con->{info}->{has_pending_data} = _make_h1_has_pending_data ($con);
+    $con->{peer_closed} = delete $info->{peer_closed};
+    $con->{info}->{peer_closed} = _make_h1_peer_closed ($con);
     $con->{reader} = (delete $info->{readable})->get_reader ('byob');
     $con->{writer} = (delete $info->{writable})->get_writer;
     $con->{state} = 'initial';
@@ -184,6 +228,7 @@ sub new ($$) {
 
       $con->_oneof (undef);
       delete $con->{timer};
+      delete $con->{cleanup_timer};
       return undef;
     }, sub {
       my $error = Web::Transport::Error->wrap ($_[0]);
@@ -195,6 +240,7 @@ sub new ($$) {
 
       $con->_oneof ($_[0]);
       delete $con->{timer};
+      delete $con->{cleanup_timer};
       return undef;
     }) : $con->{reader}->closed->then (sub {
       return promised_wait_until {
@@ -248,6 +294,10 @@ sub new ($$) {
     (delete $con->{ready}->[1])->(undef), delete $con->{ready}->[2];
     return Promise->all ([$p1, $p2, delete $info->{closed}])->then (sub {
       $con->{streams_done}->();
+      delete $con->{has_pending_data};
+      delete $con->{info}->{has_pending_data} if defined $con->{info};
+      delete $con->{peer_closed};
+      delete $con->{info}->{peer_closed} if defined $con->{info};
       (delete $con->{closed}->[1])->(undef), delete $con->{closed}->[2];
     });
   })->catch (sub {
@@ -260,10 +310,15 @@ sub new ($$) {
     (delete $con->{writer})->abort ($error) if defined $con->{writer};
     (delete $con->{reader})->cancel ($error)->catch (sub { })
         if defined $con->{reader};
+    delete $con->{cleanup_timer};
 
     (delete $con->{ready}->[2])->($error), delete $con->{ready}->[1]
         if defined $con->{ready}->[1];
     $con->{streams_done}->();
+    delete $con->{has_pending_data};
+    delete $con->{info}->{has_pending_data} if defined $con->{info};
+    delete $con->{peer_closed};
+    delete $con->{info}->{peer_closed} if defined $con->{info};
     (delete $con->{closed}->[1])->(undef), delete $con->{closed}->[2];
   });
 
@@ -781,6 +836,18 @@ sub _check_send_request ($) {
     return Promise->reject ($con->{exit} || Web::Transport::TypeError->new ("Connection is closed"));
   } elsif (not ($con->{state} eq 'initial' or $con->{state} eq 'waiting')) {
     return Promise->reject (Web::Transport::TypeError->new ("Connection is busy"));
+  } elsif ($con->{state} eq 'waiting' and ($con->has_pending_data or $con->peer_closed)) {
+    ## The connection has already served a request and is about to be
+    ## reused, but it has unread data or has been closed by the peer
+    ## since the last exchange.  Do not write a new request onto such a
+    ## connection (Chromium / Firefox reject the reuse of a connection
+    ## with unexpected pending data).  A fresh connection (state
+    ## 'initial') is not checked here: a response arriving before the
+    ## request is written is not a fatal condition and is processed
+    ## normally.
+    $con->{to_be_closed} = 1;
+    return Promise->reject
+        (Web::Transport::TypeError->new ("Existing connection is broken"));
   }
   
   return $con->{writer}->write
@@ -845,6 +912,11 @@ sub closed ($) {
 ## connection AFTER any ongoing stream has been completed.  If the
 ## HTTP connection is not ready yet, any ongoing connection attempt is
 ## aborted.  It returns the |closed| promise anyway.
+##
+## A request that has already been received, in whole or in part, or
+## that has been already sent by the peer (i.e. its data is pending in
+## the transport), is treated as an ongoing stream and is completed.
+## The connection is closed without accepting any new request.
 sub close_after_current_stream ($) {
   my $con = $_[0];
 
@@ -855,13 +927,48 @@ sub close_after_current_stream ($) {
   if ($con->{state} eq 'initial' or
       $con->{state} eq 'before request-line' or # XXXspec
       $con->{state} eq 'waiting') {
-    $con->{exit} = $error;
-    $con->_send_done (close => 1);
+    if (not $con->has_pending_data) {
+      $con->{no_new_requests} = 1;
+      $con->{exit} = $error;
+      $con->_send_done (close => 1);
+    } else {
+      $con->{exit} = $error;
+    }
     $con->_read;
   }
 
   return $con->{closed}->[0];
 } # close_after_current_stream
+
+## Return whether the HTTP connection has, or is about to receive,
+## any data that can be read by the HTTP parser, i.e. the connection
+## is not idle.  The return value is always a boolean.  It is used by
+## the |close_after_current_stream| method to determine whether a new
+## request (which has not been received but is pending in the
+## transport) should be accepted.
+sub has_pending_data ($) {
+  my $con = $_[0];
+  return 1 if defined $con->{rbuf} and $con->{rbuf} ne '';
+  my $h = $con->{has_pending_data};
+  croak "Underlying transport does not implement |has_pending_data|"
+      unless defined $h;
+  return $h->();
+} # has_pending_data
+
+## Return whether the peer has closed the connection or an error has
+## occurred on the underlying transport, i.e. the connection can no
+## longer be reused for new requests.  It does not consider |rbuf|:
+## even if there is data pending in the parser, the connection is
+## closed once the underlying transport signals EOF or an error.  It
+## returns a false value if the underlying transport does not
+## implement |peer_closed| (in which case the traditional behavior of
+## the HTTP connection is preserved).
+sub peer_closed ($) {
+  my $con = $_[0];
+  my $h = $con->{peer_closed};
+  return 0 unless defined $h;
+  return $h->();
+} # peer_closed
 
 ## Return whether the HTTP connection is ready and accepting new
 ## requests or not.
@@ -886,6 +993,7 @@ sub abort ($;$%) {
   $con->{exit} = $error;
 
   (delete $con->{aborter})->abort ($error) if defined $con->{aborter};
+  $con->{no_new_requests} = 1;
   if (not defined $con->{state}) {
     return $con->{closed}->[0];
   }
@@ -1038,26 +1146,30 @@ sub _both_done ($) {
 
     delete $con->{disable_timer};
     if ($con->{to_be_closed}) {
+      $con->{cleanup_started} = 1;
+      $con->{lingering_read} = 0;
+      delete $con->{output_done};
       delete $con->{exit}
           if UNIVERSAL::isa ($con->{exit}, 'Web::Transport::ProtocolError');
     my ($r_written, $s_written) = promised_cv;
     if (defined $con->{writer}) {
       my $writer = $con->{writer};
       &promised_cleanup ($s_written, $writer->close);
-      $con->{timer} = AE::timer 1, 0, sub {
+      $con->{cleanup_timer} = AE::timer 1, 0, sub {
         $writer->abort (_pe "HTTP completion timer (1)");
         $s_written->();
       };
       delete $con->{writer};
     } else {
-      delete $con->{timer};
       $s_written->();
     }
     $r_written->then (sub {
+      $con->{output_done} = 1;
       if (defined $con->{reader}) { # XXX spec
-        $con->closed->then (sub { delete $con->{timer} });
-        $con->{timer} = AE::timer 1, 0, sub {
+        $con->closed->then (sub { delete $con->{cleanup_timer} });
+        $con->{cleanup_timer} = AE::timer 1, 0, sub {
           return unless defined $con->{reader};
+          delete $con->{cleanup_timer};
           $con->{reader}->cancel ($error);
           delete $con->{reader};
         };
@@ -1088,13 +1200,14 @@ sub _both_done ($) {
   delete $con->{aborter};
 
   if ($con->{to_be_closed}) {
+    $con->{cleanup_started} = 1;
     delete $con->{exit}
         if UNIVERSAL::isa ($con->{exit}, 'Web::Transport::ProtocolError');
     my ($r_written, $s_written) = promised_cv;
     if (defined $con->{writer}) {
       my $writer = $con->{writer};
       &promised_cleanup ($s_written, $writer->close);
-      $con->{timer} = AE::timer 1, 0, sub {
+      $con->{cleanup_timer} = AE::timer 1, 0, sub {
         $writer->abort (_pe "HTTP completion timer (1)");
         $s_written->();
       };
@@ -1104,9 +1217,10 @@ sub _both_done ($) {
     }
     $r_written->then (sub {
       if (defined $con->{reader}) { # XXX spec
-        $con->closed->then (sub { delete $con->{timer} });
-        $con->{timer} = AE::timer 1, 0, sub {
+        $con->closed->then (sub { delete $con->{cleanup_timer} });
+        $con->{cleanup_timer} = AE::timer 1, 0, sub {
           return unless defined $con->{reader};
+          delete $con->{cleanup_timer};
           $con->{reader}->cancel ($error);
           delete $con->{reader};
         };
@@ -1848,14 +1962,25 @@ sub _read ($) {
   my $self = $_[0];
   return unless defined $self->{reader};
   return ((promised_until {
-    return $self->{reader}->read (DataView->new (ArrayBuffer->new ($Streams::_Common::DefaultBufferSize)))->then (sub {
+    my $lingering = ($self->{output_done} and $self->{state} eq 'stopped');
+    my $size = $Streams::_Common::DefaultBufferSize;
+    if ($lingering) {
+      my $remaining = $self->{lingering_limit} - $self->{lingering_read};
+      if ($remaining <= 0) {
+        $self->{reader}->cancel (_pe 'HTTP lingering limit')->catch (sub { });
+        return 'done';
+      }
+      $size = $remaining if $remaining < $size;
+    }
+    return $self->{reader}->read (DataView->new (ArrayBuffer->new ($size)))->then (sub {
       return 'done' if $_[0]->{done};
 
-      if ($self->{disable_timer}) {
+      if ($self->{disable_timer} or $self->{cleanup_started}) {
         delete $self->{timer};
       } else {
         $self->{timer} = AE::timer $ReadTimeout, 0, sub { $self->_timeout };
       }
+      $self->{lingering_read} += $_[0]->{value}->byte_length if $lingering;
       $self->_ondata ($_[0]->{value});
 
       return not 'done';
@@ -1871,6 +1996,7 @@ sub _ondata ($$) {
   my $stream = $con->{stream}; # or undef
   my $inref = defined $in ? \($in->manakai_to_string) : \'';
   while (1) {
+    return if $con->{no_new_requests} and not defined $con->{stream};
     #warn "[$con->{state}] |$con->{rbuf}|";
     if ($con->{state} eq 'initial') {
       $con->{rbuf} .= $$inref;
@@ -2116,7 +2242,7 @@ sub _oneof ($$) {
     # $con->{state} eq 'before request-line'
     # $con->{state} eq 'waiting'
     if (defined $error or not $con->{state} eq 'waiting') {
-      if (defined $con->{writer}) {
+      if (not $con->{no_new_requests} and defined $con->{writer}) {
         my $stream = $con->_new_stream;
         $stream->{request}->{version} = '0.9';
         $stream->{request}->{method} = 'GET';
@@ -2364,6 +2490,7 @@ sub _request_headers ($) {
 sub _timeout ($) {
   my $self = $_[0];
   delete $self->{timer};
+  delete $self->{cleanup_timer};
   return $self->abort
       (Web::Transport::TypeError->new ("Read timeout ($ReadTimeout)"));
 } # _timeout
@@ -2612,6 +2739,12 @@ sub _headers_received ($;%) {
     $return->{messages} = $read_message_stream;
     $stream->{closing} = _pcap;
     $return->{closing} = $stream->{closing}->[0];
+    ## This promise is not catched or exported anywhere, such that we
+    ## need to catch here to not let its rejected promise warnings
+    ## exposed.  Any error would be reported to the application
+    ## through other promises anyway.  (Then what is the value of this
+    ## promise in the first place?)
+    $stream->{closing}->[0]->catch (sub { });
   } else { # not is_ws
     my $read_stream = ReadableStream->new ({
       type => 'bytes',
@@ -3222,7 +3355,7 @@ sub DESTROY ($) {
 
 =head1 LICENSE
 
-Copyright 2016-2022 Wakaba <wakaba@suikawiki.org>.
+Copyright 2016-2026 Wakaba <wakaba@suikawiki.org>.
 
 This library is free software; you can redistribute it and/or modify
 it under the same terms as Perl itself.

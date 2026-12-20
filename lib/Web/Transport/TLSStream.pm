@@ -326,7 +326,7 @@ sub create ($$) {
       Net::SSLeay::shutdown ($tls);
     }
     if (defined $t_w) {
-      $t_w->abort ($_[0]);
+      $t_w->abort ($_[0])->catch (sub { });
       undef $t_w;
     }
     if (defined $t_r) {
@@ -428,8 +428,10 @@ sub create ($$) {
           $ab->manakai_label ('TLS underlying transport writer');
           my $p = $t_w->write (DataView->new ($ab));
           if (not defined $t_w->desired_size or $t_w->desired_size <= 0) {
-            $p->then ($process_tls);
+            $p->then ($process_tls, sub { $abort->($_[0]) })->catch (sub { });
             return 0; # no retry
+          } else {
+            $p->catch (sub { $abort->($_[0]) })->catch (sub { });
           }
         }
         $acted = 1;

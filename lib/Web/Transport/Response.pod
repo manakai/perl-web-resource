@@ -33,6 +33,18 @@ message, and unexpected termination of connection.
 
 A human-readable short description of the network error, if any.
 
+=item $boolean = $res->is_transient_error
+
+Whether the response represents a network error that can plausibly be
+fixed by sending the same request again, such as a reset connection, a
+refused connection, or a temporary timeout.  Certificate and other
+permanent errors are reported as false.
+
+=item $boolean = $res->is_transient_status
+
+Whether the response has an HTTP status code that indicates a
+temporary failure (e.g. 408, 429, 500, 502, 503, or 504).
+
 =item $integer = $res->status
 
 If the response represents an HTTP response, the status code of the

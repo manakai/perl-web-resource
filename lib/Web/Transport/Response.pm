@@ -3,6 +3,8 @@ use strict;
 use warnings;
 use overload '""' => 'stringify', fallback => 1;
 our $VERSION = '3.0';
+use Errno qw(ECONNRESET ECONNREFUSED ETIMEDOUT EPIPE EHOSTUNREACH
+             ENETUNREACH);
 use Web::Transport::TypeError;
 
 push our @CARP_NOT, qw(
@@ -46,6 +48,44 @@ sub network_error_message ($) {
   return undef unless $_[0]->is_network_error;
   return defined $_[0]->{error} ? $_[0]->{error}->message : $_[0]->{message} // '(unknown network error)';
 } # network_error_message
+
+## Returns whether the response indicates a failure that can be fixed
+## by sending the same request again, e.g. a temporary connection
+## problem.
+sub is_transient_error ($) {
+  my ($self) = @_;
+  return 0 unless $self->is_network_error;
+  return 1 if $self->is_reset_error;
+
+  my $error = $self->{error};
+  if (defined $error and UNIVERSAL::isa ($error, 'Streams::IOError') and
+      $error->errno) {
+    my $errno = $error->errno;
+    for my $transient (ECONNRESET, ECONNREFUSED, ETIMEDOUT, EPIPE,
+                       EHOSTUNREACH, ENETUNREACH) {
+      return 1 if $errno == $transient;
+    }
+    return 0;
+  }
+
+  my $message = $self->network_error_message // '';
+  $message =~ tr/A-Z/a-z/;
+  ## Errors that are not fixed by retrying.
+  return 0 if $message =~ m{certificate|ssl|tls|icann_name_collision|no such host};
+  return 1 if $message =~ m{refused|reset|timed out|timeout|broken pipe|unreachable|temporary failure|incomplete|closed without response};
+  return 0;
+} # is_transient_error
+
+## Returns whether the HTTP status indicates a temporary server-side
+## failure.
+sub is_transient_status ($) {
+  my ($self) = @_;
+  my $status = $self->status;
+  return 1 if $status == 408 or $status == 429 or
+      $status == 500 or $status == 502 or
+      $status == 503 or $status == 504;
+  return 0;
+} # is_transient_status
 
 sub status ($) {
   return 0 if $_[0]->{ws} and $_[0]->{ws} == 1;

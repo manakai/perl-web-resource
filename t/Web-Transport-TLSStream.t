@@ -2763,6 +2763,62 @@ test {
   });
 } n => 2, name => 'certificate_manager, exception in server CM prepare, 2';
 
+test {
+  my $c = shift;
+
+  my $host = Web::Host->parse_string ('127.0.0.1');
+  my $server;
+  my $destroyed;
+  my $destroy_p = Promise->new (sub { $destroyed = $_[0] });
+  my @warn;
+  local $SIG{__WARN__} = sub { push @warn, $_[0]; warn $_[0] };
+  my $port = find_listenable_port;
+  my $server_ready = Promise->new (sub { $server = $_[0] });
+
+  my $p = tcp_server $host->to_ascii, $port, sub {
+    create_tls_server ($_[0], $_[1], $_[2])->then (sub {
+      my $info = $_[0];
+      $server_ready->($info);
+    });
+  };
+
+  create_tls_client ($host, $port)->then (sub {
+    my $info = $_[0];
+    my $w = $info->{writable}->get_writer;
+    my $r = $info->{readable}->get_reader;
+    return $server_ready->then (sub {
+      my $sinfo = $_[0];
+      # Close server side to cause broken pipe on client writes
+      my $sw = $sinfo->{writable}->get_writer;
+      return $sw->close->then (sub { return $sinfo });
+    })->then (sub {
+      my $sinfo = $_[0];
+      # Write until broken pipe
+      my $q = Promise->resolve;
+      for (1..100) {
+        $q = $q->then (sub { return $w->write (dv "x" x 1024); })->catch (sub { });
+      }
+      return $q->then (sub { return promised_sleep 1 })->then (sub {
+        return $w->close->catch (sub { });
+      })->then (sub {
+        return $r->cancel->catch (sub { });
+      })->then (sub {
+        return $info->{closed};
+      })->catch (sub { });
+    });
+  })->then (sub {
+    return promised_sleep 1;
+  })->then (sub {
+    test {
+      my @bp = grep { /Broken pipe/ and /Uncaught rejection/ } @warn;
+      is scalar @bp, 0, 'no uncaught broken pipe rejection';
+    } $c;
+  })->then (sub {
+    done $c;
+    undef $c;
+  });
+} n => 1, name => 'no uncaught rejection on broken pipe write';
+
 Test::Certificates->wait_create_cert;
 run_tests;
 
